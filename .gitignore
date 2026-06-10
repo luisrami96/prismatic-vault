@@ -1,0 +1,24 @@
+# Build output
+bin/
+obj/
+publish/
+dist/
+*.pdb
+
+# Local launch copy and test output
+PrismaticVault.exe
+smoke-test-report.txt
+
+# User-local data
+Saves/
+*.json.user
+
+# IDE/user files
+*.csproj.user
+.vs/
+.idea/
+*.user
+
+# OS clutter
+Thumbs.db
+Desktop.ini
