@@ -4,12 +4,29 @@ Prismatic Vault is a complete Windows tabletop-inspired fantasy RPG. The compute
 
 ## Download and Play on Windows
 
-1. Open the GitHub Releases page for this repository.
-2. Download `PrismaticVault-win-x64.zip` from the latest release.
+Fastest option:
+
+1. Download the latest standalone `PrismaticVault.exe`:
+   <https://github.com/luisrami96/prismatic-vault/releases/latest/download/PrismaticVault.exe>
+2. Double-click `PrismaticVault.exe`.
+3. If Windows SmartScreen appears, choose **More info**, then **Run anyway**. This can happen for new unsigned indie games.
+
+ZIP option:
+
+1. Open the latest release:
+   <https://github.com/luisrami96/prismatic-vault/releases/latest>
+2. Download `PrismaticVault-win-x64.zip`.
 3. Right-click the ZIP file and choose **Extract All**.
 4. Open the extracted folder.
 5. Double-click `PrismaticVault.exe`.
-6. If Windows SmartScreen appears, choose **More info**, then **Run anyway**. This can happen for new unsigned indie games.
+
+If you used GitHub's green **Code > Download ZIP** button instead of Releases, open:
+
+```text
+Playable\PrismaticVault.exe
+```
+
+The source-code ZIP also includes that playable copy now.
 
 Choose one of four classes:
 

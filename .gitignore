@@ -8,6 +8,7 @@ dist/
 # Local launch copy and test output
 PrismaticVault.exe
 smoke-test-report.txt
+!Playable/PrismaticVault.exe
 
 # User-local data
 Saves/
