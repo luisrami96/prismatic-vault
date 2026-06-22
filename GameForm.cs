@@ -31,6 +31,7 @@ public sealed class GameForm : Form
     private int _targetIndex;
     private float _time;
     private string _tooltip = "";
+    private string _statusMessage = "";
     private Graphics? _currentGraphics;
     private Rectangle _windowedBounds;
     private FormBorderStyle _windowedBorder;
@@ -202,6 +203,11 @@ public sealed class GameForm : Form
             var exists = SaveManager.Exists(slot);
             AddButton(new Rectangle(52 + (slot - 1) * 170, loadY, 150, 32), exists ? $"Load Slot {slot}" : $"Slot {slot} Empty", () => LoadSlot(slot), exists, $"Load save slot {slot}.", Color.FromArgb(78, 183, 255));
         }
+
+        if (!string.IsNullOrWhiteSpace(_statusMessage))
+        {
+            DrawWrapped(g, _statusMessage, _smallFont, Color.FromArgb(224, 232, 242), new Rectangle(52, loadY - 42, bounds.Width - 104, 34), 2);
+        }
     }
 
     private void DrawCampaign(Graphics g, Rectangle bounds, Biome biome)
@@ -295,7 +301,7 @@ public sealed class GameForm : Form
         AddButton(new Rectangle(x + (bw + 8) * 3, y, bw, bh), "Oracle DM", AskOracle, _state.Settings.OptionalAiFlavor && AiDungeonMaster.IsConfigured, "Ask optional AI flavor narrator if configured; offline DM always works.", Color.FromArgb(255, 112, 188));
 
         var offline = _state.Settings.OptionalAiFlavor && !AiDungeonMaster.IsConfigured
-            ? "AI flavor is toggled on, but no endpoint is configured; offline DM fallback is active."
+            ? AiDungeonMaster.ConfigurationNotice
             : "Offline procedural DM is active. All core story, events, dice, and encounters work without an API key.";
         DrawWrapped(g, offline, _smallFont, Color.FromArgb(197, 207, 220), new Rectangle(rect.X, y + bh + 10, rect.Width, 42), 2);
     }
@@ -547,7 +553,7 @@ public sealed class GameForm : Form
         for (var slot = 1; slot <= 3; slot++)
         {
             var exists = SaveManager.Exists(slot);
-            DrawString(g, $"Slot {slot}: {(exists ? File.GetLastWriteTime(SaveManager.SlotPath(slot)).ToString("g") : "empty")}", _bodyFont, Color.FromArgb(224, 232, 242), new Rectangle(rect.X, y, rect.Width, 24), ContentAlignment.MiddleLeft);
+            DrawString(g, $"Slot {slot}: {SaveManager.SlotSummary(slot)}", _bodyFont, Color.FromArgb(224, 232, 242), new Rectangle(rect.X, y, rect.Width, 24), ContentAlignment.MiddleLeft);
             AddButton(new Rectangle(rect.X, y + 30, 112, 32), $"Save {slot}", () => SaveSlot(slot), _state is not null, $"Save to slot {slot}.", Color.FromArgb(111, 218, 196));
             AddButton(new Rectangle(rect.X + 122, y + 30, 112, 32), $"Load {slot}", () => LoadSlot(slot), exists, $"Load slot {slot}.", Color.FromArgb(108, 180, 250));
             y += 78;
@@ -556,6 +562,10 @@ public sealed class GameForm : Form
         y += 8;
         AddButton(new Rectangle(rect.X, y, 160, 34), "New Campaign", () => { _screen = ScreenMode.ClassSelect; _state = null; _audio.Stop(); }, true, "Return to class selection. Save first if needed.", Color.FromArgb(240, 128, 128));
         DrawWrapped(g, $"Save folder: {SaveManager.SaveDirectory}", _smallFont, Color.FromArgb(190, 202, 216), new Rectangle(rect.X, y + 44, rect.Width, 62), 3);
+        if (!string.IsNullOrWhiteSpace(_statusMessage))
+        {
+            DrawWrapped(g, _statusMessage, _smallFont, Color.FromArgb(224, 232, 242), new Rectangle(rect.X, y + 106, rect.Width, 34), 2);
+        }
     }
 
     private void DrawTabs(Graphics g, Rectangle rect, Biome biome)
@@ -1018,19 +1028,25 @@ public sealed class GameForm : Form
             return;
         }
 
-        SaveManager.Save(_state, slot);
-        GameEngine.AddNarration(_state, $"Saved campaign to slot {slot}.");
+        if (SaveManager.TrySave(_state, slot, out var message))
+        {
+            ShowStatus(message);
+            return;
+        }
+
+        ShowStatus(message);
     }
 
     private void LoadSlot(int slot)
     {
-        var loaded = SaveManager.Load(slot);
-        if (loaded is null)
+        if (!SaveManager.TryLoad(slot, out var loaded, out var message) || loaded is null)
         {
+            ShowStatus(message);
             return;
         }
 
         _state = loaded;
+        _statusMessage = message;
         _screen = ScreenMode.Campaign;
         _activeTab = TabKind.Character;
         _selectedInventoryIndex = 0;
@@ -1038,6 +1054,17 @@ public sealed class GameForm : Form
         _targetIndex = 0;
         ApplyWindowModeFromSettings();
         _audio.Apply(_state);
+    }
+
+    private void ShowStatus(string message)
+    {
+        _statusMessage = message;
+        if (_state is not null)
+        {
+            GameEngine.AddNarration(_state, message);
+        }
+
+        Invalidate();
     }
 
     private async void AskOracle()

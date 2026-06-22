@@ -80,6 +80,39 @@ public static class SmokeTests
             Assert(loaded.RngState == state.RngState, "rng state persisted");
             report.Add("Save/load: ok");
 
+            var badSavePath = SaveManager.SlotPath(97);
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(badSavePath)!);
+                File.WriteAllText(badSavePath, "{ this is not a campaign");
+                Assert(!SaveManager.TryLoad(97, out _, out var badSaveMessage), "malformed save is rejected");
+                Assert(badSaveMessage.Contains("could not be loaded", StringComparison.OrdinalIgnoreCase), "malformed save has friendly status");
+                report.Add("Save defense: ok");
+            }
+            finally
+            {
+                TryDelete(badSavePath);
+            }
+
+            var originalEndpoint = Environment.GetEnvironmentVariable("PRISMATIC_VAULT_AI_ENDPOINT");
+            try
+            {
+                Environment.SetEnvironmentVariable("PRISMATIC_VAULT_AI_ENDPOINT", "file:///tmp/nope");
+                Assert(!AiDungeonMaster.IsConfigured, "file endpoint is rejected");
+                Assert(AiDungeonMaster.ConfigurationNotice.Contains("refused", StringComparison.OrdinalIgnoreCase), "unsafe endpoint has friendly status");
+
+                Environment.SetEnvironmentVariable("PRISMATIC_VAULT_AI_ENDPOINT", "http://example.com/v1/chat/completions");
+                Assert(!AiDungeonMaster.IsConfigured, "non-local HTTP endpoint is rejected");
+
+                Environment.SetEnvironmentVariable("PRISMATIC_VAULT_AI_ENDPOINT", "http://localhost:11434/v1/chat/completions");
+                Assert(AiDungeonMaster.IsConfigured, "localhost HTTP endpoint is allowed for testing");
+                report.Add("AI endpoint guard: ok");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("PRISMATIC_VAULT_AI_ENDPOINT", originalEndpoint);
+            }
+
             TryDelete(SaveManager.SlotPath(98));
             report.Add("Smoke test passed.");
             File.WriteAllLines(LastReportPath, report);

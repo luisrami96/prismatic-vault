@@ -68,6 +68,8 @@ If that folder cannot be written, the game falls back to:
 
 Save files include class, level, stats, equipment, inventory, quests, story act, current location, unlocked areas, settings, and random seed/state.
 
+Save files are local data and are treated as untrusted input. The game rejects oversized saves, bounds slot numbers, loads with validation, clamps impossible values, and writes saves atomically so a failed write is less likely to corrupt the current slot.
+
 ## Optional AI Flavor
 
 The game is fully playable offline. Optional AI narration is only used if you enable Optional AI in Settings and set:
@@ -78,7 +80,13 @@ $env:PRISMATIC_VAULT_AI_KEY="your_api_key"
 $env:PRISMATIC_VAULT_AI_MODEL="your_model_name"
 ```
 
+Only HTTPS endpoints are accepted, except for plain HTTP on localhost for local testing. Do not commit API keys or endpoint secrets. If the endpoint is missing, malformed, or not allowed, the offline Dungeon Master continues automatically.
+
 If no endpoint/key is configured or the request fails, the offline Dungeon Master continues automatically.
+
+## Security and Review
+
+See [SECURITY.md](SECURITY.md) for the vulnerability reporting path, supported security scope, and a reviewer-friendly note. Short version: Prismatic Vault is a standalone Windows game with local saves and optional outbound AI flavor only when you configure it.
 
 ## Build
 
