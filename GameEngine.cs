@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -119,7 +120,10 @@ public static class GameEngine
     public static GameState NewGame(CharacterClass characterClass)
     {
         var profile = GameData.GetClass(characterClass);
-        var seed = unchecked((ulong)DateTime.UtcNow.Ticks ^ ((ulong)Environment.TickCount64 << 17) ^ (ulong)characterClass * 7919UL);
+        Span<byte> seedBytes = stackalloc byte[sizeof(ulong)];
+        RandomNumberGenerator.Fill(seedBytes);
+        var seed = BitConverter.ToUInt64(seedBytes);
+        seed = seed == 0 ? 0x9E3779B97F4A7C15UL : seed;
         var player = new Player
         {
             Name = profile.Title.Split(' ')[0],
@@ -1306,6 +1310,19 @@ public static class GameEngine
 
 public static class SaveManager
 {
+    private const int CurrentSaveVersion = 1;
+    private const int MinSlot = 1;
+    private const int MaxSlot = 99;
+    private const int MaxSaveBytes = 1_048_576;
+    private const int MaxInventoryItems = 120;
+    private const int MaxShopItems = 32;
+    private const int MaxQuests = 32;
+    private const int MaxNarrationLines = 80;
+    private const int MaxDiceRolls = 120;
+    private const int MaxKnownIds = 32;
+    private const int MaxStatusEffects = 12;
+    private const int MaxEnemies = 8;
+
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
@@ -1332,54 +1349,492 @@ public static class SaveManager
         }
     }
 
-    public static string SlotPath(int slot) => Path.Combine(SaveDirectory, $"slot{slot}.json");
+    public static string SlotPath(int slot)
+    {
+        if (!TryGetSlotPath(slot, out var path, out var message))
+        {
+            throw new ArgumentOutOfRangeException(nameof(slot), message);
+        }
+
+        return path;
+    }
 
     public static void Save(GameState state, int slot)
     {
+        ArgumentNullException.ThrowIfNull(state);
+
+        if (!TryGetSlotPath(slot, out var path, out var message))
+        {
+            throw new ArgumentOutOfRangeException(nameof(slot), message);
+        }
+
+        state.SaveVersion = CurrentSaveVersion;
         state.SavedAt = DateTime.Now;
-        Directory.CreateDirectory(SaveDirectory);
-        File.WriteAllText(SlotPath(slot), JsonSerializer.Serialize(state, JsonOptions));
+        NormalizeState(state);
+
+        var directory = Path.GetDirectoryName(path) ?? SaveDirectory;
+        Directory.CreateDirectory(directory);
+        var tempPath = Path.Combine(directory, $"slot{slot}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(state, JsonOptions));
+            if (bytes.Length > MaxSaveBytes)
+            {
+                throw new InvalidOperationException($"Save slot {slot} is too large to write safely.");
+            }
+
+            File.WriteAllBytes(tempPath, bytes);
+            File.Move(tempPath, path, overwrite: true);
+        }
+        finally
+        {
+            TryDelete(tempPath);
+        }
     }
 
-    public static GameState? Load(int slot)
+    public static bool TrySave(GameState state, int slot, out string message)
     {
-        var path = SlotPath(slot);
+        try
+        {
+            Save(state, slot);
+            message = $"Saved campaign to slot {slot}.";
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException)
+        {
+            message = $"Save failed: {FriendlyError(ex.Message)}";
+            return false;
+        }
+    }
+
+    public static GameState? Load(int slot) => TryLoad(slot, out var state, out _) ? state : null;
+
+    public static bool TryLoad(int slot, out GameState? state, out string message)
+    {
+        state = null;
+        if (!TryGetSlotPath(slot, out var path, out message))
+        {
+            return false;
+        }
+
         if (!File.Exists(path))
         {
-            return null;
+            message = $"Slot {slot} is empty.";
+            return false;
         }
 
-        var state = JsonSerializer.Deserialize<GameState>(File.ReadAllText(path), JsonOptions);
-        if (state is not null)
+        try
         {
-            state.UnlockedBiomeIds ??= new HashSet<string> { "city" };
-            state.Quests ??= new List<Quest>();
-            state.NarrationLog ??= new List<string>();
-            state.DiceLog ??= new List<DiceRoll>();
-            state.Player.Inventory ??= new List<Item>();
-            GameEngine.AddNarration(state, $"Loaded slot {slot} from {path}.");
-        }
+            var info = new FileInfo(path);
+            if (info.Length > MaxSaveBytes)
+            {
+                message = $"Slot {slot} is too large to load safely.";
+                return false;
+            }
 
-        return state;
+            state = JsonSerializer.Deserialize<GameState>(File.ReadAllText(path, Encoding.UTF8), JsonOptions);
+            if (state is null)
+            {
+                message = $"Slot {slot} did not contain a campaign.";
+                return false;
+            }
+
+            NormalizeState(state);
+            GameEngine.AddNarration(state, $"Loaded slot {slot}.");
+            message = $"Loaded slot {slot}.";
+            return true;
+        }
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            message = $"Slot {slot} could not be loaded: {FriendlyError(ex.Message)}";
+            state = null;
+            return false;
+        }
     }
 
-    public static bool Exists(int slot) => File.Exists(SlotPath(slot));
+    public static bool Exists(int slot)
+    {
+        try
+        {
+            return TryGetSlotPath(slot, out var path, out _) && File.Exists(path);
+        }
+        catch (IOException)
+        {
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    public static string SlotSummary(int slot)
+    {
+        try
+        {
+            if (!TryGetSlotPath(slot, out var path, out _))
+            {
+                return "unavailable";
+            }
+
+            return File.Exists(path) ? File.GetLastWriteTime(path).ToString("g") : "empty";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            return "unreadable";
+        }
+    }
+
+    private static bool TryGetSlotPath(int slot, out string path, out string message)
+    {
+        path = "";
+        if (slot is < MinSlot or > MaxSlot)
+        {
+            message = $"Save slot {slot} is outside the supported range ({MinSlot}-{MaxSlot}).";
+            return false;
+        }
+
+        try
+        {
+            var root = Path.GetFullPath(SaveDirectory);
+            var candidate = Path.GetFullPath(Path.Combine(root, $"slot{slot}.json"));
+            var rootWithSeparator = Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar;
+            if (!candidate.StartsWith(rootWithSeparator, StringComparison.OrdinalIgnoreCase))
+            {
+                message = "Save path escaped the save folder.";
+                return false;
+            }
+
+            path = candidate;
+            message = "";
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            message = FriendlyError(ex.Message);
+            return false;
+        }
+    }
+
+    private static void NormalizeState(GameState state)
+    {
+        state.SaveVersion = CurrentSaveVersion;
+        state.Player ??= new Player();
+        state.Settings ??= new GameSettings();
+        state.Player.BaseStats ??= new Stats();
+        state.Player.Equipment ??= new EquipmentSet();
+        state.Player.Inventory ??= new List<Item>();
+        state.Player.KnownAbilityIds ??= new List<string>();
+        state.Player.LearnedPassiveIds ??= new List<string>();
+        state.Player.StatusEffects ??= new List<StatusEffect>();
+        state.UnlockedBiomeIds ??= new HashSet<string>();
+        state.Quests ??= new List<Quest>();
+        state.NarrationLog ??= new List<string>();
+        state.DiceLog ??= new List<DiceRoll>();
+        state.ShopStock ??= new List<Item>();
+
+        if (!Enum.IsDefined(state.Player.Class))
+        {
+            state.Player.Class = CharacterClass.Warrior;
+        }
+
+        if (!Enum.IsDefined(state.Settings.Difficulty))
+        {
+            state.Settings.Difficulty = Difficulty.Standard;
+        }
+
+        state.Player.Name = ClampText(state.Player.Name, 48, "Wayfarer");
+        state.Player.Level = Math.Clamp(state.Player.Level, 1, 50);
+        state.Player.Experience = Math.Clamp(state.Player.Experience, 0, 9_999_999);
+        state.Player.Gold = Math.Clamp(state.Player.Gold, 0, 999_999);
+        state.Player.SkillPoints = Math.Clamp(state.Player.SkillPoints, 0, 200);
+        ClampStats(state.Player.BaseStats);
+
+        var validBiomeIds = GameData.Biomes.Select(b => b.Id).ToHashSet(StringComparer.Ordinal);
+        if (!validBiomeIds.Contains(state.CurrentBiomeId))
+        {
+            state.CurrentBiomeId = "city";
+        }
+
+        state.UnlockedBiomeIds = state.UnlockedBiomeIds
+            .Where(validBiomeIds.Contains)
+            .Take(GameData.Biomes.Count)
+            .ToHashSet(StringComparer.Ordinal);
+        state.UnlockedBiomeIds.Add("city");
+        state.UnlockedBiomeIds.Add(state.CurrentBiomeId);
+
+        var profile = GameData.GetClass(state.Player.Class);
+        var validAbilityIds = profile.Abilities.Where(a => a.LevelRequired <= state.Player.Level).Select(a => a.Id).ToHashSet(StringComparer.Ordinal);
+        state.Player.KnownAbilityIds = state.Player.KnownAbilityIds
+            .Where(validAbilityIds.Contains)
+            .Distinct(StringComparer.Ordinal)
+            .Take(MaxKnownIds)
+            .ToList();
+        foreach (var ability in profile.Abilities.Where(a => a.LevelRequired <= 1))
+        {
+            if (!state.Player.KnownAbilityIds.Contains(ability.Id))
+            {
+                state.Player.KnownAbilityIds.Add(ability.Id);
+            }
+        }
+
+        var validPassiveIds = profile.Passives.Where(p => p.LevelRequired <= state.Player.Level).Select(p => p.Id).ToHashSet(StringComparer.Ordinal);
+        state.Player.LearnedPassiveIds = state.Player.LearnedPassiveIds
+            .Where(validPassiveIds.Contains)
+            .Distinct(StringComparer.Ordinal)
+            .Take(MaxKnownIds)
+            .ToList();
+
+        state.Player.Inventory = state.Player.Inventory.Where(i => i is not null).Take(MaxInventoryItems).ToList();
+        foreach (var item in state.Player.Inventory)
+        {
+            NormalizeItem(item);
+        }
+
+        NormalizeEquipment(state.Player.Equipment);
+        state.Player.StatusEffects = state.Player.StatusEffects.Where(s => s is not null).Take(MaxStatusEffects).ToList();
+        foreach (var status in state.Player.StatusEffects)
+        {
+            NormalizeStatus(status);
+        }
+
+        state.StoryAct = Math.Clamp(state.StoryAct, 1, 20);
+        state.CampaignDay = Math.Clamp(state.CampaignDay, 1, 9_999);
+        state.DungeonDepth = Math.Clamp(state.DungeonDepth, 0, 9_999);
+        state.Settings.Volume = Math.Clamp(state.Settings.Volume, 0, 100);
+        state.Settings.TextSpeed = Math.Clamp(state.Settings.TextSpeed, 1, 3);
+        state.Settings.ResolutionIndex = Math.Clamp(state.Settings.ResolutionIndex, 0, 3);
+
+        state.Quests = state.Quests.Where(q => q is not null).Take(MaxQuests).ToList();
+        foreach (var quest in state.Quests)
+        {
+            NormalizeQuest(quest);
+        }
+
+        state.NarrationLog = state.NarrationLog
+            .Where(l => !string.IsNullOrWhiteSpace(l))
+            .Select(l => ClampText(l, 320))
+            .TakeLast(MaxNarrationLines)
+            .ToList();
+
+        state.DiceLog = state.DiceLog.Where(d => d is not null).TakeLast(MaxDiceRolls).ToList();
+        foreach (var roll in state.DiceLog)
+        {
+            NormalizeDiceRoll(roll);
+        }
+
+        state.ShopStock = state.ShopStock.Where(i => i is not null).Take(MaxShopItems).ToList();
+        foreach (var item in state.ShopStock)
+        {
+            NormalizeItem(item);
+        }
+
+        if (state.ActiveEncounter is not null)
+        {
+            NormalizeEncounter(state.ActiveEncounter);
+        }
+
+        state.Player.Hp = Math.Clamp(state.Player.Hp, 0, GameRules.MaxHp(state.Player));
+        state.Player.Mana = Math.Clamp(state.Player.Mana, 0, GameRules.MaxMana(state.Player));
+        state.RandomSeed = state.RandomSeed == 0 ? 0x9E3779B97F4A7C15UL : state.RandomSeed;
+        state.RngState = state.RngState == 0 ? state.RandomSeed : state.RngState;
+    }
+
+    private static void NormalizeEquipment(EquipmentSet equipment)
+    {
+        var weapon = equipment.Weapon;
+        var armor = equipment.Armor;
+        var trinket = equipment.Trinket;
+
+        NormalizeEquipmentItem(ref weapon, "Weapon");
+        NormalizeEquipmentItem(ref armor, "Armor");
+        NormalizeEquipmentItem(ref trinket, "Trinket");
+
+        equipment.Weapon = weapon;
+        equipment.Armor = armor;
+        equipment.Trinket = trinket;
+    }
+
+    private static void NormalizeEquipmentItem(ref Item? item, string slot)
+    {
+        if (item is null)
+        {
+            return;
+        }
+
+        if (item.Type is not (ItemType.Weapon or ItemType.Armor or ItemType.Trinket))
+        {
+            item = null;
+            return;
+        }
+
+        item.Slot = slot;
+        NormalizeItem(item);
+    }
+
+    private static void NormalizeItem(Item item)
+    {
+        if (!Enum.IsDefined(item.Type))
+        {
+            item.Type = ItemType.Consumable;
+        }
+
+        item.Id = ClampText(item.Id, 64, Guid.NewGuid().ToString("N"));
+        item.Name = ClampText(item.Name, 72, "Unnamed Relic");
+        item.Slot = ClampText(item.Slot, 24);
+        item.Rarity = ClampText(item.Rarity, 24, "Common");
+        item.Dice = ClampText(item.Dice, 12);
+        item.Effect = ClampText(item.Effect, 32);
+        item.Description = ClampText(item.Description, 220);
+        item.Power = Math.Clamp(item.Power, 0, 999);
+        item.Value = Math.Clamp(item.Value, 0, 99_999);
+        item.StatBonuses ??= new Dictionary<string, int>();
+        item.StatBonuses = item.StatBonuses
+            .Where(kvp => IsKnownStat(kvp.Key))
+            .ToDictionary(kvp => kvp.Key, kvp => Math.Clamp(kvp.Value, -20, 100), StringComparer.Ordinal);
+        item.Tags ??= new List<string>();
+        item.Tags = item.Tags.Where(t => !string.IsNullOrWhiteSpace(t)).Select(t => ClampText(t, 32)).Distinct(StringComparer.Ordinal).Take(16).ToList();
+    }
+
+    private static void NormalizeQuest(Quest quest)
+    {
+        quest.Id = ClampText(quest.Id, 64, Guid.NewGuid().ToString("N"));
+        quest.Name = ClampText(quest.Name, 72, "Untitled Quest");
+        quest.Description = ClampText(quest.Description, 260);
+        quest.Goal = ClampText(quest.Goal, 160);
+        quest.Progress = Math.Clamp(quest.Progress, 0, 9_999);
+        quest.Target = Math.Clamp(quest.Target, 1, 9_999);
+        if (!Enum.IsDefined(quest.Status))
+        {
+            quest.Status = QuestStatus.Active;
+        }
+    }
+
+    private static void NormalizeDiceRoll(DiceRoll roll)
+    {
+        roll.Actor = ClampText(roll.Actor, 64);
+        roll.Reason = ClampText(roll.Reason, 120);
+        roll.Count = Math.Clamp(roll.Count, 1, 20);
+        roll.Sides = Math.Clamp(roll.Sides, 2, 100);
+        roll.Modifier = Math.Clamp(roll.Modifier, -500, 500);
+        roll.Rolls ??= new List<int>();
+        roll.Rolls = roll.Rolls.Select(r => Math.Clamp(r, 1, roll.Sides)).Take(roll.Count).ToList();
+        roll.Total = Math.Clamp(roll.Total, -1_000, 5_000);
+        roll.Critical = ClampText(roll.Critical, 32);
+    }
+
+    private static void NormalizeEncounter(Encounter encounter)
+    {
+        encounter.Description = ClampText(encounter.Description, 180);
+        encounter.Round = Math.Clamp(encounter.Round, 1, 999);
+        encounter.Enemies ??= new List<Enemy>();
+        encounter.Enemies = encounter.Enemies.Where(e => e is not null).Take(MaxEnemies).ToList();
+        foreach (var enemy in encounter.Enemies)
+        {
+            NormalizeEnemy(enemy);
+        }
+    }
+
+    private static void NormalizeEnemy(Enemy enemy)
+    {
+        enemy.Name = ClampText(enemy.Name, 72, "Unknown Enemy");
+        enemy.Description = ClampText(enemy.Description, 220);
+        enemy.Stats ??= new Stats();
+        ClampStats(enemy.Stats);
+        enemy.Level = Math.Clamp(enemy.Level, 1, 50);
+        enemy.MaxHp = Math.Clamp(enemy.MaxHp, 1, 5_000);
+        enemy.Hp = Math.Clamp(enemy.Hp, 0, enemy.MaxHp);
+        enemy.ArmorClass = Math.Clamp(enemy.ArmorClass, 1, 80);
+        enemy.DamageDie = ClampText(enemy.DamageDie, 12, "d6");
+        enemy.StatusAttack = ClampText(enemy.StatusAttack, 32);
+        enemy.StatusEffects ??= new List<StatusEffect>();
+        enemy.StatusEffects = enemy.StatusEffects.Where(s => s is not null).Take(MaxStatusEffects).ToList();
+        foreach (var status in enemy.StatusEffects)
+        {
+            NormalizeStatus(status);
+        }
+    }
+
+    private static void NormalizeStatus(StatusEffect status)
+    {
+        status.Name = ClampText(status.Name, 32);
+        status.Turns = Math.Clamp(status.Turns, 0, 99);
+        status.Power = Math.Clamp(status.Power, 0, 999);
+    }
+
+    private static void ClampStats(Stats stats)
+    {
+        stats.Might = Math.Clamp(stats.Might, 0, 80);
+        stats.Mind = Math.Clamp(stats.Mind, 0, 80);
+        stats.Agility = Math.Clamp(stats.Agility, 0, 80);
+        stats.Spirit = Math.Clamp(stats.Spirit, 0, 80);
+        stats.Vitality = Math.Clamp(stats.Vitality, 0, 80);
+    }
+
+    private static bool IsKnownStat(string stat) => stat is "Might" or "Mind" or "Agility" or "Spirit" or "Vitality";
+
+    private static string ClampText(string? value, int maxLength, string fallback = "")
+    {
+        var trimmed = string.IsNullOrWhiteSpace(value) ? fallback : value.Trim();
+        if (trimmed.Length <= maxLength)
+        {
+            return trimmed;
+        }
+
+        return trimmed[..maxLength];
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // Temporary save files are best-effort cleanup only.
+        }
+    }
+
+    private static string FriendlyError(string message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return "the vault refused a suspicious save operation.";
+        }
+
+        return ClampText(message.Replace(Environment.NewLine, " "), 180);
+    }
 }
 
 public static class AiDungeonMaster
 {
-    public static bool IsConfigured => !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("PRISMATIC_VAULT_AI_ENDPOINT"));
+    private const int MaxResponseChars = 16_384;
+    private const int MaxNarrationChars = 240;
+
+    public static bool IsConfigured => TryGetSafeEndpoint(out _, out _);
+
+    public static string ConfigurationNotice
+    {
+        get
+        {
+            _ = TryGetSafeEndpoint(out _, out var notice);
+            return notice;
+        }
+    }
 
     public static async Task<string?> RequestFlavorAsync(GameState state, CancellationToken cancellationToken = default)
     {
-        var endpoint = Environment.GetEnvironmentVariable("PRISMATIC_VAULT_AI_ENDPOINT");
-        if (string.IsNullOrWhiteSpace(endpoint))
+        if (!TryGetSafeEndpoint(out var endpoint, out _))
         {
             return null;
         }
 
         var key = Environment.GetEnvironmentVariable("PRISMATIC_VAULT_AI_KEY");
-        var model = Environment.GetEnvironmentVariable("PRISMATIC_VAULT_AI_MODEL") ?? "gpt-4.1-mini";
+        var model = ClampAiText(Environment.GetEnvironmentVariable("PRISMATIC_VAULT_AI_MODEL"), 80, "gpt-4.1-mini");
         var biome = GameData.GetBiome(state.CurrentBiomeId);
         var prompt = $"Write one vivid, original fantasy Dungeon Master sentence for a tabletop RPG. Location: {biome.Name}. Hero: level {state.Player.Level} {state.Player.Class}. Current quest act: {state.StoryAct}. Keep it under 32 words.";
 
@@ -1409,14 +1864,25 @@ public static class AiDungeonMaster
                 return null;
             }
 
-            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+            if (response.Content.Headers.ContentLength > MaxResponseChars)
+            {
+                return null;
+            }
+
+            var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
+            if (responseBody.Length > MaxResponseChars)
+            {
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(responseBody);
             var root = doc.RootElement;
             if (root.TryGetProperty("choices", out var choices) && choices.GetArrayLength() > 0)
             {
                 var choice = choices[0];
                 if (choice.TryGetProperty("message", out var message) && message.TryGetProperty("content", out var content))
                 {
-                    return content.GetString()?.Trim();
+                    return ClampAiText(content.GetString(), MaxNarrationChars);
                 }
             }
         }
@@ -1426,5 +1892,45 @@ public static class AiDungeonMaster
         }
 
         return null;
+    }
+
+    private static bool TryGetSafeEndpoint(out Uri endpoint, out string notice)
+    {
+        endpoint = new Uri("https://example.invalid");
+        var endpointText = Environment.GetEnvironmentVariable("PRISMATIC_VAULT_AI_ENDPOINT");
+        if (string.IsNullOrWhiteSpace(endpointText))
+        {
+            notice = "AI flavor is toggled on, but no endpoint is configured; offline DM fallback is active.";
+            return false;
+        }
+
+        if (!Uri.TryCreate(endpointText.Trim(), UriKind.Absolute, out var uri))
+        {
+            notice = "Oracle endpoint refused: Error 418, the crystal accepted your ambition but not that URL.";
+            return false;
+        }
+
+        if (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp)
+        {
+            notice = "Oracle endpoint refused: only HTTPS endpoints, or localhost HTTP for testing, are allowed.";
+            return false;
+        }
+
+        if (uri.Scheme == Uri.UriSchemeHttp && !uri.IsLoopback)
+        {
+            notice = "Oracle endpoint refused: plain HTTP is limited to localhost testing.";
+            return false;
+        }
+
+        endpoint = uri;
+        notice = "Optional AI endpoint configured; offline DM fallback remains ready.";
+        return true;
+    }
+
+    private static string ClampAiText(string? value, int maxLength, string fallback = "")
+    {
+        var trimmed = string.IsNullOrWhiteSpace(value) ? fallback : value.Trim();
+        trimmed = new string(trimmed.Where(c => !char.IsControl(c) || c is '\r' or '\n' or '\t').ToArray());
+        return trimmed.Length <= maxLength ? trimmed : trimmed[..maxLength];
     }
 }

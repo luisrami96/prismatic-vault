@@ -11,6 +11,7 @@
     <Version>1.0.0</Version>
     <Authors>Codex</Authors>
     <Description>A colorful tabletop-inspired fantasy dungeon campaign for Windows.</Description>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>

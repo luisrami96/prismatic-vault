@@ -12,6 +12,7 @@ smoke-test-report.txt
 
 # User-local data
 Saves/
+**/Saves/
 *.json.user
 
 # IDE/user files
